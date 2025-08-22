@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SME Advisor — Standalone Chatbot MVP</title>
+<link rel="icon" href="data:,">
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  .bubble{max-width:75%; padding:.6rem .8rem; border-radius:1rem;}
+  .from-user{background:#111827; color:#fff; border-bottom-right-radius:.25rem}
+  .from-bot{background:#fff; color:#111827; border:1px solid #e5e7eb; border-bottom-left-radius:.25rem}
+  .msgrow{display:flex; margin:.35rem 0}
+  .msgrow.user{justify-content:flex-end}
+  .msgrow.bot{justify-content:flex-start}
+  .scroll-y{overflow-y:auto}
+  code.k{background:#111827; color:#fff; border-radius:.4rem; padding:.15rem .35rem; font-size:.8rem}
+</style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+<div class="max-w-6xl mx-auto p-4 md:p-6">
+  <header class="mb-4 md:mb-6 flex items-center justify-between">
+    <div>
+      <h1 class="text-2xl font-bold">SME Advisor — Chatbot MVP</h1>
+      <p class="text-sm text-slate-600">Upload your transactions CSV. Ask things like: “cash flow this month?”, “who owes me the most?”, “top expenses last month”, “trend last 3 months”.</p>
+    </div>
+    <div class="flex gap-2">
+      <button id="btnSample" class="text-xs underline">Load sample</button>
+      <button id="btnClear" class="text-xs underline text-rose-600">Reset</button>
+    </div>
+  </header>
+
+  <section class="grid md:grid-cols-3 gap-4">
+    <div class="md:col-span-1 bg-white rounded-2xl p-4 shadow-sm">
+      <h2 class="font-semibold mb-2">Your Data</h2>
+      <input id="fileInput" type="file" accept=".csv" class="w-full border rounded-xl p-2 mb-2">
+      <p class="text-xs text-slate-500 mb-3">Required columns anywhere: <code>Date</code>, <code>Type</code> (income/expense), <code>Amount</code>. Optional: <code>Party</code>, <code>DueDate</code>, <code>Paid</code>.</p>
+      <div class="text-sm">
+        <div class="flex justify-between"><span class="text-slate-500">Rows loaded</span><span id="rowsCount">0</span></div>
+        <div class="flex justify-between"><span class="text-slate-500">Range</span><span id="rangeLbl">—</span></div>
+      </div>
+      <hr class="my-3">
+      <h3 class="font-semibold mb-1">Advisor Options</h3>
+      <label class="block text-xs text-slate-500 mb-1">Overdue threshold (days)</label>
+      <input id="overdueDays" type="number" value="7" class="w-full border rounded-xl p-2 mb-3">
+      <details class="text-xs text-slate-500">
+        <summary class="cursor-pointer">Optional: Use OpenAI to polish answers</summary>
+        <div class="mt-2 space-y-1">
+          <label class="block">API Key</label>
+          <input id="openaiKey" type="password" placeholder="sk-..." class="w-full border rounded-xl p-2">
+          <label class="block">Model</label>
+          <input id="openaiModel" type="text" value="gpt-4o-mini" class="w-full border rounded-xl p-2">
+          <p>Leave blank to stay fully offline. Your key is stored only in this browser session.</p>
+        </div>
+      </details>
+    </div>
+
+    <div class="md:col-span-2 bg-white rounded-2xl p-0 shadow-sm flex flex-col">
+      <div id="chat" class="scroll-y p-3 md:p-4" style="height: 480px;"></div>
+      <div class="p-3 md:p-4 border-t bg-slate-50 rounded-b-2xl">
+        <div class="flex gap-2">
+          <input id="msg" type="text" class="flex-1 border rounded-xl p-2" placeholder="Type a question… e.g., cash flow this month?">
+          <button id="send" class="bg-slate-900 text-white px-4 rounded-xl">Send</button>
+        </div>
+        <div class="mt-2 flex flex-wrap gap-2 text-xs">
+          <button class="q btn px-2 py-1 border rounded-xl" data-q="cash flow this month">Cash flow (this month)</button>
+          <button class="q btn px-2 py-1 border rounded-xl" data-q="who owes me the most">Top overdue</button>
+          <button class="q btn px-2 py-1 border rounded-xl" data-q="top expenses last month">Top expenses</button>
+          <button class="q btn px-2 py-1 border rounded-xl" data-q="revenue and expenses trend last 3 months">Trend 3 months</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="mt-6 bg-white rounded-2xl p-4 shadow-sm">
+    <h2 class="font-semibold mb-2">Revenue vs. Expenses — selected period</h2>
+    <canvas id="chart" height="120"></canvas>
+  </section>
+</div>
+
+<script>
+// ---------- Utilities ----------
+const fmtINR = (n)=> new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR',maximumFractionDigits:0}).format(n||0);
+const dISO = (d)=> (new Date(d)).toISOString().slice(0,10);
+const monthNames = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+
+function toast(text){ console.log(text); }
+
+// ---------- State ----------
+let rows = [];           // normalized
+let sourceHeaders = {};  // header mapping
+let chart;
+
+// ---------- Chat UI ----------
+const chat = document.getElementById('chat');
+function addMsg(text, who="bot"){
+  const row = document.createElement('div');
+  row.className = `msgrow ${who==='user'?'user':'bot'}`;
+  const b = document.createElement('div');
+  b.className = `bubble ${who==='user'?'from-user':'from-bot'}`;
+  b.innerHTML = text;
+  row.appendChild(b);
+  chat.appendChild(row);
+  chat.scrollTop = chat.scrollHeight;
+}
+function setThinking(){
+  addMsg("…thinking");
+}
+
+// ---------- Data ingestion ----------
+function guessHeaderMap(keys){
+  const norm = (s)=> String(s||'').toLowerCase().replace(/\s+/g,'');
+  const map = {};
+  keys.forEach(k=>{
+    const nk = norm(k);
+    if(/date/.test(nk)) map.date = k;
+    if(/type|txn|kind/.test(nk)) map.type = k;
+    if(/amount|amt|value/.test(nk)) map.amount = k;
+    if(/party|customer|client|vendor|name/.test(nk)) map.party = k;
+    if(/due/.test(nk)) map.due = k;
+    if(/paid|status/.test(nk)) map.paid = k;
+    if(/category|cat/.test(nk)) map.category = k;
+  });
+  return map;
+}
+
+function normalizeRows(data){
+  sourceHeaders = guessHeaderMap(Object.keys(data[0]||{}));
+  return data.map(r=>{
+    const obj = {...r};
+    obj._date = r[sourceHeaders.date] || r.Date || r.date;
+    obj._type = String(r[sourceHeaders.type] || r.Type || r.type || '').toLowerCase().includes('exp') ? 'expense' : 'income';
+    obj._amount = parseFloat(String(r[sourceHeaders.amount] || r.Amount || r.amount || '0').replace(/[,₹]/g,'')) || 0;
+    obj._party = r[sourceHeaders.party] || r.Party || r.party || '';
+    obj._due = r[sourceHeaders.due] || r.DueDate || r.duedate || '';
+    obj._paid = String(r[sourceHeaders.paid] || r.Paid || r.paid || '').toLowerCase().startsWith('y');
+    obj._category = r[sourceHeaders.category] || r.Category || r.category || '';
+    return obj;
+  }).filter(r=> !!r._date && !isNaN(new Date(r._date)));
+}
+
+function updateStats(){
+  if(!rows.length){
+    document.getElementById('rowsCount').textContent = "0";
+    document.getElementById('rangeLbl').textContent = "—";
+    return;
+  }
+  const ds = rows.map(r=> new Date(r._date));
+  const min = new Date(Math.min(...ds));
+  const max = new Date(Math.max(...ds));
+  document.getElementById('rowsCount').textContent = String(rows.length);
+  document.getElementById('rangeLbl').textContent = dISO(min) + " → " + dISO(max);
+}
+
+document.getElementById('fileInput').addEventListener('change', (e)=>{
+  const f = e.target.files[0]; if(!f) return;
+  Papa.parse(f, {header:true, skipEmptyLines:true, complete:(res)=>{
+    rows = normalizeRows(res.data);
+    localStorage.setItem('smeRows', JSON.stringify(rows));
+    updateStats();
+    addMsg("Data loaded. Ask me something like <code class='k'>cash flow this month</code> or <code class='k'>who owes me the most</code>.");
+  }});
+});
+
+document.getElementById('btnSample').addEventListener('click', ()=>{
+  const csv = `Date,Type,Amount,Party,DueDate,Paid,Category
+2025-07-28,income,22000,Acme Foods,2025-08-05,Yes,Sales
+2025-07-29,expense,8000,Meta Ads,,,"Marketing"
+2025-07-30,income,12000,Blue Retail,2025-08-10,No,Sales
+2025-07-30,expense,4500,Logistics Co,,,"Logistics"
+2025-08-02,income,30000,Acme Foods,2025-08-15,No,Sales
+2025-08-03,expense,12000,Salary,,,"Payroll"
+2025-08-05,expense,3500,Swiggy Ads,,,"Marketing"
+2025-08-08,income,18000,Retail Hub,2025-08-20,No,Sales
+2025-08-11,expense,2500,Subscriptions,,,"SaaS"
+2025-08-12,expense,3200,Utilities,,,"Utilities"
+`;
+  Papa.parse(csv, {header:true, complete:(res)=>{
+    rows = normalizeRows(res.data);
+    localStorage.setItem('smeRows', JSON.stringify(rows));
+    updateStats();
+    addMsg("Loaded sample data. Fire away.");
+  }});
+});
+
+document.getElementById('btnClear').addEventListener('click', ()=>{
+  localStorage.removeItem('smeRows'); rows=[]; updateStats(); chat.innerHTML=''; greet();
+});
+
+// ---------- Period parsing ----------
+function parsePeriod(text){
+  const now = new Date();
+  const low = text.toLowerCase();
+  const tokens = low.split(/\s+/);
+  const mIdx = monthNames.findIndex(m => low.includes(m));
+  const numMonthsBack = /last\s+(\d+)\s+months?/.exec(low);
+  const lastMonth = /last\s+month/.test(low);
+  const thisMonth = /this\s+month/.test(low);
+  const last3 = /last\s+3\s+months/.test(low) || /quarter/.test(low);
+  const thisWeek = /this\s+week/.test(low);
+  const lastWeek = /last\s+week/.test(low);
+
+  if(last3){
+    const to = new Date(now.getFullYear(), now.getMonth()+1, 0);
+    const from = new Date(now.getFullYear(), now.getMonth()-2, 1);
+    return {from, to};
+  }
+  if(numMonthsBack){
+    const n = parseInt(numMonthsBack[1],10);
+    const to = new Date(now.getFullYear(), now.getMonth()+1, 0);
+    const from = new Date(now.getFullYear(), now.getMonth()-n+1, 1);
+    return {from, to};
+  }
+  if(thisMonth || (!thisWeek && !lastWeek && !lastMonth && mIdx===-1)){
+    // default to this month if nothing else
+    const from = new Date(now.getFullYear(), now.getMonth(), 1);
+    const to = new Date(now.getFullYear(), now.getMonth()+1, 0);
+    return {from, to};
+  }
+  if(lastMonth){
+    const from = new Date(now.getFullYear(), now.getMonth()-1, 1);
+    const to = new Date(now.getFullYear(), now.getMonth(), 0);
+    return {from, to};
+  }
+  if(thisWeek){
+    const day = now.getDay(); // 0 Sun
+    const from = new Date(now); from.setDate(now.getDate()-((day+6)%7));
+    const to = new Date(from); to.setDate(from.getDate()+6);
+    return {from, to};
+  }
+  if(lastWeek){
+    const day = now.getDay();
+    const endLast = new Date(now); endLast.setDate(now.getDate()-((day+6)%7)-1);
+    const startLast = new Date(endLast); startLast.setDate(endLast.getDate()-6);
+    return {from:startLast, to:endLast};
+  }
+  if(mIdx>-1){
+    // explicit month (assume current year)
+    const yMatch = /20\d{2}/.exec(low);
+    const year = yMatch ? parseInt(yMatch[0],10) : now.getFullYear();
+    const from = new Date(year, mIdx, 1);
+    const to = new Date(year, mIdx+1, 0);
+    return {from, to};
+  }
+  // fallback
+  const from = new Date(now.getFullYear(), now.getMonth(), 1);
+  const to = new Date(now.getFullYear(), now.getMonth()+1, 0);
+  return {from,to};
+}
+
+function inRange(date, from, to){
+  const t = new Date(date).getTime();
+  return t >= new Date(from).getTime() && t <= new Date(to).getTime();
+}
+
+// ---------- Analytics ----------
+function aggregate(period){
+  const {from, to} = period;
+  const selected = rows.filter(r=> inRange(r._date, from, to));
+  const revenue = selected.filter(r=> r._type==='income').reduce((a,b)=> a+(b._amount||0),0);
+  const expenses = selected.filter(r=> r._type==='expense').reduce((a,b)=> a+(b._amount||0),0);
+  const cashflow = revenue-expenses;
+
+  const overdueDays = parseInt(document.getElementById('overdueDays').value||'7',10);
+  const today = new Date();
+  const overdue = rows.filter(r => r._type==='income' && !r._paid && r._due)
+    .filter(r => ((today - new Date(r._due))/(1000*3600*24)) > overdueDays)
+    .map(r => ({party:r._party||'Customer', amount:r._amount, due:r._due}))
+    .sort((a,b)=> b.amount-a.amount);
+
+  // expenses by category/party top
+  const expenseRows = selected.filter(r=> r._type==='expense');
+  const byParty = {};
+  expenseRows.forEach(r=>{ byParty[r._party||'Misc']=(byParty[r._party||'Misc']||0)+ (r._amount||0); });
+  const topExpenses = Object.entries(byParty).map(([k,v])=>({party:k, amount:v})).sort((a,b)=> b.amount-a.amount).slice(0,5);
+
+  return {from, to, revenue, expenses, cashflow, overdue, topExpenses};
+}
+
+function drawChart(period){
+  const {from, to} = period;
+  // group by week within period (or month if long)
+  const days = (to-from)/(1000*3600*24);
+  const bins = [];
+  if(days<=40){
+    // weekly
+    const start = new Date(from);
+    start.setDate(start.getDate()-((start.getDay()+6)%7)); // to Monday
+    for(let d=new Date(start); d<=to; d.setDate(d.getDate()+7)){
+      const end = new Date(d); end.setDate(end.getDate()+6);
+      bins.push({label: dISO(d)+"–"+dISO(end), from:new Date(d), to:end});
+    }
+  }else{
+    // monthly
+    const start = new Date(from.getFullYear(), from.getMonth(), 1);
+    for(let m=new Date(start); m<=to; m.setMonth(m.getMonth()+1)){
+      const end = new Date(m.getFullYear(), m.getMonth()+1, 0);
+      bins.push({label: m.toLocaleString('en', {month:'short', year:'2-digit'}), from:new Date(m), to:end});
+    }
+  }
+  const rev = [], exp = [];
+  bins.forEach(b=>{
+    const agg = aggregate({from:b.from, to:b.to});
+    rev.push(agg.revenue); exp.push(agg.expenses);
+  });
+
+  const ctx = document.getElementById('chart');
+  if(chart) chart.destroy();
+  chart = new Chart(ctx, {
+    type:'bar',
+    data:{
+      labels: bins.map(b=>b.label),
+      datasets:[
+        {label:'Revenue', data:rev},
+        {label:'Expenses', data:exp}
+      ]
+    },
+    options:{
+      responsive:true,
+      scales:{ y:{ beginAtZero:true } },
+      plugins:{ legend:{ position:'top' } }
+    }
+  });
+}
+
+// ---------- NLU & Answers ----------
+async function answer(question){
+  const q = question.trim();
+  if(!q){ return; }
+  if(!rows.length){
+    return addMsg("Load your CSV first (or click <em>Load sample</em>).");
+  }
+  const period = parsePeriod(q);
+  const agg = aggregate(period);
+  drawChart(period);
+
+  const low = q.toLowerCase();
+  let text = "";
+
+  const dateSpan = `${dISO(agg.from)} to ${dISO(agg.to)}`;
+
+  if(/\bcash ?flow|\bprofit|\bloss/.test(low)){
+    text += `<strong>Cash flow (${dateSpan}):</strong> ${fmtINR(agg.cashflow)} (Revenue ${fmtINR(agg.revenue)} − Expenses ${fmtINR(agg.expenses)}).`;
+    if(agg.cashflow<0) text += ` Cash is negative — cut non‑essential spend 10–15% and follow up on receivables.`;
+    else text += ` Positive cash — consider early‑payment discounts to accelerate inflows.`;
+  }
+  else if(/revenue|sales|income/.test(low) && /expense|cost|spend/.test(low)){
+    text += `<strong>Revenue:</strong> ${fmtINR(agg.revenue)}; <strong>Expenses:</strong> ${fmtINR(agg.expenses)} (${dateSpan}).`;
+  }
+  else if(/revenue|sales|income/.test(low)){
+    text += `<strong>Revenue (${dateSpan}):</strong> ${fmtINR(agg.revenue)}.`;
+  }
+  else if(/expense|cost|spend/.test(low)){
+    text += `<strong>Expenses (${dateSpan}):</strong> ${fmtINR(agg.expenses)}.`;
+  }
+  else if(/overdue|who owes|receivable|pending/.test(low)){
+    if(agg.overdue.length){
+      const sum = agg.overdue.reduce((a,b)=>a+b.amount,0);
+      const top = agg.overdue.slice(0,5).map(r=> `${r.party} (${fmtINR(r.amount)})`).join(', ');
+      text += `Overdue receivables (~${fmtINR(sum)}). Top: ${top}. Want a follow‑up template?`;
+    } else {
+      text += `No overdue receivables beyond your threshold.`;
+    }
+  }
+  else if(/top\s+expenses|biggest\s+expenses|spend\s+breakdown/.test(low)){
+    if(agg.topExpenses.length){
+      const list = agg.topExpenses.map(t=> `${t.party}: ${fmtINR(t.amount)}`).join('; ');
+      text += `Top expense buckets (${dateSpan}): ${list}.`;
+    } else {
+      text += `No expenses found in the selected period.`;
+    }
+  }
+  else if(/trend|last\s+\d+\s+months|quarter/.test(low)){
+    text += `Showing revenue vs. expenses trend for ${dateSpan} (see chart).`;
+  }
+  else if(/help|what can you do|\?/.test(low)){
+    text += `Try: <code class='k'>cash flow this month</code>, <code class='k'>who owes me the most</code>, <code class='k'>top expenses last month</code>, <code class='k'>trend last 3 months</code>.`;
+  }
+  else{
+    text += `I didn’t catch that. Try asking about cash flow, revenue, expenses, overdues, or trends.`;
+  }
+
+  // Optional: OpenAI polish (client-side; user-supplied key)
+  const key = document.getElementById('openaiKey').value.trim();
+  if(key){
+    try{
+      const model = document.getElementById('openaiModel').value.trim() || 'gpt-4o-mini';
+      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+        method:'POST',
+        headers:{'Authorization':`Bearer ${key}`,'Content-Type':'application/json'},
+        body: JSON.stringify({
+          model,
+          messages:[
+            {role:'system', content:'You are a concise SME financial advisor. Keep answers under 100 words and India-context (INR).'},
+            {role:'user', content:`Rephrase this answer to be clearer:\n${text}`}
+          ]
+        })
+      });
+      if(resp.ok){
+        const data = await resp.json();
+        const polished = data.choices?.[0]?.message?.content?.trim();
+        if(polished) text = polished;
+      }
+    }catch(e){ /* stay silent if API fails */ }
+  }
+
+  addMsg(text);
+}
+
+// ---------- Wire UI ----------
+document.getElementById('send').addEventListener('click', ()=>{
+  const m = document.getElementById('msg'); const v = m.value; if(!v) return;
+  addMsg(v, 'user'); m.value='';
+  setTimeout(()=> answer(v), 150);
+});
+document.getElementById('msg').addEventListener('keydown', (e)=>{
+  if(e.key==='Enter'){ document.getElementById('send').click(); }
+});
+document.querySelectorAll('button.q').forEach(b=> b.addEventListener('click', ()=>{
+  document.getElementById('msg').value = b.dataset.q; document.getElementById('send').click();
+}));
+
+function greet(){
+  addMsg("Hi! I’m your <strong>SME Advisor</strong>. Load a CSV, then ask: <code class='k'>cash flow this month</code> • <code class='k'>who owes me the most</code> • <code class='k'>top expenses last month</code> • <code class='k'>trend last 3 months</code>.");
+}
+(function init(){
+  try{
+    const saved = localStorage.getItem('smeRows');
+    if(saved){ rows = JSON.parse(saved); updateStats(); }
+  }catch(_){}
+  greet();
+})();
+</script>
+</body>
+</html>
